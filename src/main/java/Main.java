@@ -66,67 +66,51 @@ public class Main {
                         .addUserMessage(prompt)
                         .addTool(readTool);
 
-        ChatCompletion response =
-                client.chat().completions().create(params.build());
-
-        if (response.choices().isEmpty()) {
-            throw new RuntimeException("No choices in response");
-        }
-
-        var message = response.choices().get(0).message();
-
-        // TODO: Inspect the assistant message's tool calls.
-        // For each Read call:
-        // 1. Parse its JSON arguments into ReadFileTool.
-        var toolCalls = message.toolCalls().orElse(List.of());
-
-        if (toolCalls.isEmpty()) {
-            System.out.print(message.content().orElse(""));
-            return;
-        }
-
-        var toolCall = toolCalls.get(0);
-
-        String argumentsJson = toolCall.function().arguments();
-
         ObjectMapper objectMapper = new ObjectMapper();
 
-        ReadFileTool readFileTool = objectMapper.readValue(
-                argumentsJson,
-                ReadFileTool.class
-        );
+        while (true) {
 
-        String contents = readFileTool.execute();
+            // 1. Call the model.
+            ChatCompletion response =
+                    client.chat().completions().create(params.build());
 
-        // 2. Call execute() to read the file.
-        // 3. Append the assistant message and tool result to params.
-        // 4. Call the model again with params.build().
-        // 5. Print the final response, not the initial tool-call message.
+            // 2. Get assistant message.
+            var message = response.choices().get(0).message();
 
-        // Preserve the assistant message containing the tool call.
-        params.addMessage(message);
+            // 3. Save assistant message.
+            params.addMessage(message);
 
-        // Return the file contents as the tool result.
-        params.addMessage(
-                ChatCompletionToolMessageParam.builder()
-                        .toolCallId(toolCall.id())
-                        .content(contents)
-                        .build()
-        );
+            // 4. Check tool calls.
+            var toolCalls = message.toolCalls().orElse(List.of());
 
-        // Ask the model to respond using the file contents.
-        ChatCompletion finalResponse =
-                client.chat().completions().create(params.build());
+            if (toolCalls.isEmpty()) {
+                System.out.print(message.content().orElse(""));
+                break;
+            }
 
-        if (finalResponse.choices().isEmpty()) {
-            throw new RuntimeException("No choices in final response");
+            // 5. Execute all tool calls.
+            for (var toolCall : toolCalls) {
+
+                String argumentsJson = toolCall.function().arguments();
+
+                ReadFileTool readFileTool =
+                        objectMapper.readValue(
+                                argumentsJson,
+                                ReadFileTool.class
+                        );
+
+                String contents = readFileTool.execute();
+
+                // 6. Append tool result.
+                params.addMessage(
+                        ChatCompletionToolMessageParam.builder()
+                                .toolCallId(toolCall.id())
+                                .content(contents)
+                                .build()
+                );
+            }
         }
+       // System.out.println(response.content().orElse("could not find an answer"));
 
-        System.out.print(
-                finalResponse.choices().get(0)
-                        .message()
-                        .content()
-                        .orElse("")
-        );
     }
 }
