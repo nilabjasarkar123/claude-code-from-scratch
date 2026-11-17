@@ -107,6 +107,9 @@ public class Main {
             ChatCompletion response =
                     client.chat().completions().create(params.build());
 
+            if (response.choices().isEmpty()) {
+                throw new RuntimeException("No choices in response");
+            }
             // 2. Get assistant message.
             var message = response.choices().get(0).message();
 
