@@ -164,6 +164,7 @@ public class Main {
                                 .content(result)
                                 .build()
                 );
+            }
         }
        // System.out.println(response.content().orElse("could not find an answer"));
 
