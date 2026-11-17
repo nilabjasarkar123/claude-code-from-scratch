@@ -60,11 +60,44 @@ public class Main {
                 )
                 .build();
 
+
+        ChatCompletionTool writeTool = ChatCompletionTool.builder()
+                .function(
+                        FunctionDefinition.builder()
+                                .name("Write")
+                                .description("Write content to a file")
+                                .parameters(
+                                        JsonValue.from(Map.of(
+                                                "type", "object",
+                                                "required", List.of(
+                                                        "file_path",
+                                                        "content"
+                                                ),
+                                                "properties", Map.of(
+                                                        "file_path", Map.of(
+                                                                "type", "string",
+                                                                "description",
+                                                                "The path of the file to write to"
+                                                        ),
+                                                        "content", Map.of(
+                                                                "type", "string",
+                                                                "description",
+                                                                "The content to write to the file"
+                                                        )
+                                                )
+                                        ))
+                                )
+                                .build()
+                )
+                .build();
+
+
         ChatCompletionCreateParams.Builder params =
                 ChatCompletionCreateParams.builder()
                         .model("anthropic/claude-haiku-4.5")
                         .addUserMessage(prompt)
-                        .addTool(readTool);
+                        .addTool(readTool)
+                .addTool(writeTool);
 
         ObjectMapper objectMapper = new ObjectMapper();
 
