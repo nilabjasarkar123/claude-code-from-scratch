@@ -124,24 +124,46 @@ public class Main {
             // 5. Execute all tool calls.
             for (var toolCall : toolCalls) {
 
+                String toolName = toolCall.function().name();
                 String argumentsJson = toolCall.function().arguments();
 
-                ReadFileTool readFileTool =
-                        objectMapper.readValue(
-                                argumentsJson,
-                                ReadFileTool.class
+                String result;
+
+                switch (toolName) {
+
+                    case "Read": {
+                        ReadFileTool readFileTool =
+                                objectMapper.readValue(
+                                        argumentsJson,
+                                        ReadFileTool.class
+                                );
+
+                        result = readFileTool.execute();
+                        break;
+                    }
+
+                    case "Write": {
+                        WriteFileTool writeFileTool =
+                                objectMapper.readValue(
+                                        argumentsJson,
+                                        WriteFileTool.class
+                                );
+
+                        result = writeFileTool.execute();
+                        break;
+                    }
+
+                    default:
+                        throw new IllegalArgumentException(
+                                "Unknown tool: " + toolName
                         );
-
-                String contents = readFileTool.execute();
-
-                // 6. Append tool result.
+                }
                 params.addMessage(
                         ChatCompletionToolMessageParam.builder()
                                 .toolCallId(toolCall.id())
-                                .content(contents)
+                                .content(result)
                                 .build()
                 );
-            }
         }
        // System.out.println(response.content().orElse("could not find an answer"));
 
