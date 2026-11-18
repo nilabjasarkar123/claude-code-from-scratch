@@ -181,6 +181,13 @@ public class Main {
                         break;
                     }
 
+                    case "Bash": {
+                        BashTool tool =
+                                objectMapper.readValue(argumentsJson, BashTool.class);
+                        result = tool.execute();
+                        break;
+                    }
+
                     default:
                         throw new IllegalArgumentException(
                                 "Unknown tool: " + toolName
