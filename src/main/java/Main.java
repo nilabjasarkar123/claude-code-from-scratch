@@ -92,12 +92,37 @@ public class Main {
                 .build();
 
 
+        ChatCompletionTool bashTool = ChatCompletionTool.builder()
+                .function(
+                        FunctionDefinition.builder()
+                                .name("Bash")
+                                .description("Execute a shell command")
+                                .parameters(
+                                        JsonValue.from(Map.of(
+                                                "type", "object",
+                                                "required", List.of("command"),
+                                                "properties", Map.of(
+                                                        "command", Map.of(
+                                                                "type", "string",
+                                                                "description",
+                                                                "The command to execute"
+                                                        )
+                                                )
+                                        ))
+                                )
+                                .build()
+                )
+                .build();
+
+
+
         ChatCompletionCreateParams.Builder params =
                 ChatCompletionCreateParams.builder()
                         .model("anthropic/claude-haiku-4.5")
                         .addUserMessage(prompt)
                         .addTool(readTool)
-                .addTool(writeTool);
+                        .addTool(writeTool)
+                        .addTool(bashTool);;
 
         ObjectMapper objectMapper = new ObjectMapper();
 
