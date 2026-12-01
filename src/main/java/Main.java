@@ -11,6 +11,10 @@ import com.openai.models.chat.completions.ChatCompletionToolMessageParam;
 
 import java.util.List;
 import java.util.Map;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.io.IOException;
+import java.util.ArrayList;
 
 public class Main {
     public static void main(String[] args) throws Exception {
@@ -20,6 +24,16 @@ public class Main {
         }
 
         String prompt = args[1];
+        List<Skill> skills = discoverSkills();
+        if (prompt.startsWith("/")) {
+            String requestedName = prompt.substring(1).split("\\s+", 2)[0];
+            for (Skill skill : skills) {
+                if (skill.name.equals(requestedName)) {
+                    prompt = skill.body;
+                    break;
+                }
+            }
+        }
 
         String apiKey = System.getenv("OPENROUTER_API_KEY");
         String baseUrl = System.getenv("OPENROUTER_BASE_URL");
@@ -119,10 +133,19 @@ public class Main {
         ChatCompletionCreateParams.Builder params =
                 ChatCompletionCreateParams.builder()
                         .model("anthropic/claude-haiku-4.5")
-                        .addUserMessage(prompt)
                         .addTool(readTool)
                         .addTool(writeTool)
                         .addTool(bashTool);;
+
+        if (!skills.isEmpty()) {
+            StringBuilder skillIndex = new StringBuilder("You have access to the following skills:\n\n");
+            for (Skill skill : skills) {
+                skillIndex.append("- ").append(skill.name).append(": ")
+                        .append(skill.description).append('\n');
+            }
+            params.addSystemMessage(skillIndex.toString().stripTrailing());
+        }
+        params.addUserMessage(prompt);
 
         ObjectMapper objectMapper = new ObjectMapper();
 
@@ -204,4 +227,59 @@ public class Main {
        // System.out.println(response.content().orElse("could not find an answer"));
 
     }
+
+    private static List<Skill> discoverSkills() throws IOException {
+        Path skillsDirectory = Path.of(".claude", "skills");
+        List<Skill> skills = new ArrayList<>();
+        if (!Files.isDirectory(skillsDirectory)) {
+            return skills;
+        }
+
+        try (var paths = Files.list(skillsDirectory)) {
+            for (Path directory : paths.filter(Files::isDirectory).toList()) {
+                Path skillFile = directory.resolve("SKILL.md");
+                if (!Files.isRegularFile(skillFile)) {
+                    continue;
+                }
+                String content = Files.readString(skillFile);
+                Skill skill = parseSkill(content);
+                if (skill != null) {
+                    skills.add(skill);
+                }
+            }
+        }
+        return skills;
+    }
+
+    private static Skill parseSkill(String content) {
+        String normalized = content.replace("\r\n", "\n");
+        if (!normalized.startsWith("---\n")) {
+            return null;
+        }
+        int closing = normalized.indexOf("\n---", 4);
+        if (closing < 0) {
+            return null;
+        }
+        String frontmatter = normalized.substring(4, closing);
+        String name = null;
+        String description = null;
+        for (String line : frontmatter.split("\n")) {
+            int colon = line.indexOf(':');
+            if (colon < 0) continue;
+            String key = line.substring(0, colon).trim();
+            String value = line.substring(colon + 1).trim();
+            if (key.equals("name")) name = value;
+            if (key.equals("description")) description = value;
+        }
+        if (name == null || description == null) {
+            return null;
+        }
+        int bodyStart = closing + 4;
+        if (bodyStart < normalized.length() && normalized.charAt(bodyStart) == '\n') {
+            bodyStart++;
+        }
+        return new Skill(name, description, normalized.substring(bodyStart).strip());
+    }
+
+    private record Skill(String name, String description, String body) {}
 }
