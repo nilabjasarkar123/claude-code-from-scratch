@@ -15,8 +15,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class Main {
+    private static final Pattern SKILL_ARGUMENT_PLACEHOLDER =
+            Pattern.compile("\\$ARGUMENTS(?:\\[(\\d+)\\])?|\\$(\\d+)");
+
     public static void main(String[] args) throws Exception {
         if (args.length < 2 || !"-p".equals(args[0])) {
             System.err.println("Usage: program -p <prompt>");
@@ -26,10 +31,19 @@ public class Main {
         String prompt = args[1];
         List<Skill> skills = discoverSkills();
         if (prompt.startsWith("/")) {
-            String requestedName = prompt.substring(1).split("\\s+", 2)[0];
+            String[] invocation = prompt.substring(1).split("\\s+", 2);
+            String requestedName = invocation[0];
+            String argumentText = invocation.length == 2
+                    ? invocation[1].trim()
+                    : "";
+            String[] skillArguments = argumentText.isEmpty()
+                    ? new String[0]
+                    : argumentText.split("\\s+");
+            String allArguments = String.join(" ", skillArguments);
             for (Skill skill : skills) {
                 if (skill.name.equals(requestedName)) {
-                    prompt = skill.body;
+                    prompt = substituteSkillArguments(
+                            skill.body, skillArguments, allArguments);
                     break;
                 }
             }
@@ -279,6 +293,34 @@ public class Main {
             bodyStart++;
         }
         return new Skill(name, description, normalized.substring(bodyStart).strip());
+    }
+
+    private static String substituteSkillArguments(
+            String body, String[] arguments, String allArguments) {
+        Matcher matcher = SKILL_ARGUMENT_PLACEHOLDER.matcher(body);
+        StringBuffer result = new StringBuffer();
+        while (matcher.find()) {
+            String replacement;
+            if (matcher.group(1) != null) {
+                replacement = argumentAt(arguments, matcher.group(1));
+            } else if (matcher.group(2) != null) {
+                replacement = argumentAt(arguments, matcher.group(2));
+            } else {
+                replacement = allArguments;
+            }
+            matcher.appendReplacement(result, Matcher.quoteReplacement(replacement));
+        }
+        matcher.appendTail(result);
+        return result.toString();
+    }
+
+    private static String argumentAt(String[] arguments, String indexText) {
+        try {
+            int index = Integer.parseInt(indexText);
+            return index < arguments.length ? arguments[index] : "";
+        } catch (NumberFormatException exception) {
+            return "";
+        }
     }
 
     private record Skill(String name, String description, String body) {}
