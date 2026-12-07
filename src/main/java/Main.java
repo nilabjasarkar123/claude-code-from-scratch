@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.HashMap;
 
 public class Main {
     private static final Pattern SKILL_ARGUMENT_PLACEHOLDER =
@@ -30,24 +31,7 @@ public class Main {
 
         String prompt = args[1];
         List<Skill> skills = discoverSkills();
-        if (prompt.startsWith("/")) {
-            String[] invocation = prompt.substring(1).split("\\s+", 2);
-            String requestedName = invocation[0];
-            String argumentText = invocation.length == 2
-                    ? invocation[1].trim()
-                    : "";
-            String[] skillArguments = argumentText.isEmpty()
-                    ? new String[0]
-                    : argumentText.split("\\s+");
-            String allArguments = String.join(" ", skillArguments);
-            for (Skill skill : skills) {
-                if (skill.name.equals(requestedName)) {
-                    prompt = substituteSkillArguments(
-                            skill.body, skillArguments, allArguments);
-                    break;
-                }
-            }
-        }
+        List<String> skillPrompts = expandSkillPrompt(prompt, skills);
 
         String apiKey = System.getenv("OPENROUTER_API_KEY");
         String baseUrl = System.getenv("OPENROUTER_BASE_URL");
@@ -159,7 +143,9 @@ public class Main {
             }
             params.addSystemMessage(skillIndex.toString().stripTrailing());
         }
-        params.addUserMessage(prompt);
+        for (String skillPrompt : skillPrompts) {
+            params.addUserMessage(skillPrompt);
+        }
 
         ObjectMapper objectMapper = new ObjectMapper();
 
@@ -321,6 +307,48 @@ public class Main {
         } catch (NumberFormatException exception) {
             return "";
         }
+    }
+
+    private static List<String> expandSkillPrompt(String prompt, List<Skill> skills) {
+        Map<String, Skill> skillsByName = new HashMap<>();
+        for (Skill skill : skills) {
+            skillsByName.put(skill.name, skill);
+        }
+
+        Matcher tokens = Pattern.compile("\\S+").matcher(prompt);
+        List<Skill> invoked = new ArrayList<>();
+        int argumentsStart = -1;
+        while (tokens.find()) {
+            String token = tokens.group();
+            if (!token.startsWith("/") || token.length() == 1) {
+                argumentsStart = tokens.start();
+                break;
+            }
+            Skill skill = skillsByName.get(token.substring(1));
+            if (skill == null) {
+                argumentsStart = tokens.start();
+                break;
+            }
+            invoked.add(skill);
+            argumentsStart = tokens.end();
+        }
+
+        if (invoked.isEmpty()) {
+            return List.of(prompt);
+        }
+
+        String argumentText = argumentsStart < prompt.length()
+                ? prompt.substring(argumentsStart).trim()
+                : "";
+        String[] arguments = argumentText.isEmpty()
+                ? new String[0]
+                : argumentText.split("\\s+");
+        List<String> expandedPrompts = new ArrayList<>();
+        for (Skill skill : invoked) {
+            expandedPrompts.add(substituteSkillArguments(
+                    skill.body, arguments, argumentText));
+        }
+        return expandedPrompts;
     }
 
     private record Skill(String name, String description, String body) {}
