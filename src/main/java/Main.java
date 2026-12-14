@@ -126,6 +126,29 @@ public class Main {
                 )
                 .build();
 
+        ChatCompletionTool skillTool = ChatCompletionTool.builder()
+                .function(
+                        FunctionDefinition.builder()
+                                .name("Skill")
+                                .description("Load a skill's instructions into the conversation")
+                                .parameters(JsonValue.from(Map.of(
+                                        "type", "object",
+                                        "required", List.of("name"),
+                                        "properties", Map.of(
+                                                "name", Map.of(
+                                                        "type", "string",
+                                                        "description", "The name of the skill to load"
+                                                ),
+                                                "args", Map.of(
+                                                        "type", "string",
+                                                        "description", "Optional arguments for the skill"
+                                                )
+                                        )
+                                )))
+                                .build()
+                )
+                .build();
+
 
 
         ChatCompletionCreateParams.Builder params =
@@ -133,7 +156,8 @@ public class Main {
                         .model("anthropic/claude-haiku-4.5")
                         .addTool(readTool)
                         .addTool(writeTool)
-                        .addTool(bashTool);;
+                        .addTool(bashTool)
+                        .addTool(skillTool);
 
         if (!skills.isEmpty()) {
             StringBuilder skillIndex = new StringBuilder("You have access to the following skills:\n\n");
@@ -141,6 +165,7 @@ public class Main {
                 skillIndex.append("- ").append(skill.name).append(": ")
                         .append(skill.description).append('\n');
             }
+            skillIndex.append("\nIf a skill matches the user's request, call the Skill tool with its name and follow the instructions it returns.");
             params.addSystemMessage(skillIndex.toString().stripTrailing());
         }
         for (String skillPrompt : skillPrompts) {
@@ -211,6 +236,30 @@ public class Main {
                         break;
                     }
 
+                    case "Skill": {
+                        SkillTool skillToolRequest = objectMapper.readValue(
+                                argumentsJson, SkillTool.class);
+                        Skill skill = skills.stream()
+                                .filter(candidate -> candidate.name.equals(skillToolRequest.name))
+                                .findFirst()
+                                .orElse(null);
+                        if (skill == null) {
+                            result = "Unknown skill: " + skillToolRequest.name;
+                        } else {
+                            String[] skillArguments = skillToolRequest.args == null
+                                    || skillToolRequest.args.isBlank()
+                                    ? new String[0]
+                                    : skillToolRequest.args.trim().split("\\s+");
+                            result = substituteSkillArguments(
+                                    skill.body,
+                                    skillArguments,
+                                    skillToolRequest.args == null ? "" : skillToolRequest.args.trim())
+                                    + "\n\nSkill directory: " + skill.directory
+                                    + "\nResolve relative paths mentioned in these instructions from this directory.";
+                        }
+                        break;
+                    }
+
                     default:
                         throw new IllegalArgumentException(
                                 "Unknown tool: " + toolName
@@ -242,7 +291,7 @@ public class Main {
                     continue;
                 }
                 String content = Files.readString(skillFile);
-                Skill skill = parseSkill(content);
+                Skill skill = parseSkill(content, directory.toAbsolutePath().normalize());
                 if (skill != null) {
                     skills.add(skill);
                 }
@@ -251,7 +300,7 @@ public class Main {
         return skills;
     }
 
-    private static Skill parseSkill(String content) {
+    private static Skill parseSkill(String content, Path directory) {
         String normalized = content.replace("\r\n", "\n");
         if (!normalized.startsWith("---\n")) {
             return null;
@@ -278,7 +327,7 @@ public class Main {
         if (bodyStart < normalized.length() && normalized.charAt(bodyStart) == '\n') {
             bodyStart++;
         }
-        return new Skill(name, description, normalized.substring(bodyStart).strip());
+        return new Skill(name, description, normalized.substring(bodyStart).strip(), directory);
     }
 
     private static String substituteSkillArguments(
@@ -351,5 +400,6 @@ public class Main {
         return expandedPrompts;
     }
 
-    private record Skill(String name, String description, String body) {}
+    private record Skill(String name, String description, String body, Path directory) {}
+    private record SkillTool(String name, String args) {}
 }
