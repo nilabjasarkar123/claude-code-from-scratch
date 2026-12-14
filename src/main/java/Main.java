@@ -1,4 +1,3 @@
-
 import com.openai.client.OpenAIClient;
 import com.openai.client.okhttp.OpenAIOkHttpClient;
 import com.openai.core.JsonValue;
@@ -11,17 +10,53 @@ import com.openai.models.chat.completions.ChatCompletionToolMessageParam;
 
 import java.util.List;
 import java.util.Map;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.HashMap;
 
 public class Main {
     private static final Pattern SKILL_ARGUMENT_PLACEHOLDER =
             Pattern.compile("\\$ARGUMENTS(?:\\[(\\d+)\\])?|\\$(\\d+)");
+
+    // Skill tool schema for model-invoked skills
+    static class SkillExecuteTool {
+        public static final String NAME = "Skill";
+
+        public static ChatCompletionTool build() {
+            return ChatCompletionTool.builder()
+                    .function(
+                            FunctionDefinition.builder()
+                                    .name("Skill")
+                                    .description(
+                                            "Execute a skill. Skills can have context: fork to run in a subagent, or context: default to include in the main conversation."
+                                    )
+                                    .parameters(
+                                            JsonValue.from(Map.of(
+                                                    "type", "object",
+                                                    "properties", Map.of(
+                                                            "name", Map.of(
+                                                                    "type", "string",
+                                                                    "description",
+                                                                    "The name of the skill to execute"
+                                                            ),
+                                                            "arguments", Map.of(
+                                                                    "type", "string",
+                                                                    "description",
+                                                                    "Optional arguments for the skill"
+                                                            )
+                                                    ),
+                                                    "required", List.of("name")
+                                            ))
+                                    )
+                                    .build()
+                    )
+                    .build();
+        }
+    }
 
     public static void main(String[] args) throws Exception {
         if (args.length < 2 || !"-p".equals(args[0])) {
@@ -126,30 +161,6 @@ public class Main {
                 )
                 .build();
 
-        ChatCompletionTool skillTool = ChatCompletionTool.builder()
-                .function(
-                        FunctionDefinition.builder()
-                                .name("Skill")
-                                .description("Load a skill's instructions into the conversation")
-                                .parameters(JsonValue.from(Map.of(
-                                        "type", "object",
-                                        "required", List.of("name"),
-                                        "properties", Map.of(
-                                                "name", Map.of(
-                                                        "type", "string",
-                                                        "description", "The name of the skill to load"
-                                                ),
-                                                "args", Map.of(
-                                                        "type", "string",
-                                                        "description", "Optional arguments for the skill"
-                                                )
-                                        )
-                                )))
-                                .build()
-                )
-                .build();
-
-
 
         ChatCompletionCreateParams.Builder params =
                 ChatCompletionCreateParams.builder()
@@ -157,7 +168,8 @@ public class Main {
                         .addTool(readTool)
                         .addTool(writeTool)
                         .addTool(bashTool)
-                        .addTool(skillTool);
+                        .addTool(SkillExecuteTool.build());
+
 
         if (!skills.isEmpty()) {
             StringBuilder skillIndex = new StringBuilder("You have access to the following skills:\n\n");
@@ -165,7 +177,7 @@ public class Main {
                 skillIndex.append("- ").append(skill.name).append(": ")
                         .append(skill.description).append('\n');
             }
-            skillIndex.append("\nIf a skill matches the user's request, call the Skill tool with its name and follow the instructions it returns.");
+            skillIndex.append("\nWhen a skill matches the user's request, call the Skill tool with its name and follow the instructions it returns.");
             params.addSystemMessage(skillIndex.toString().stripTrailing());
         }
         for (String skillPrompt : skillPrompts) {
@@ -174,107 +186,100 @@ public class Main {
 
         ObjectMapper objectMapper = new ObjectMapper();
 
+        String answer = runAgent(client, params, objectMapper, skills,
+                readTool, writeTool, bashTool);
+        System.out.print(answer);
+    }
+
+    private static String runAgent(
+            OpenAIClient client,
+            ChatCompletionCreateParams.Builder params,
+            ObjectMapper objectMapper,
+            List<Skill> skills,
+            ChatCompletionTool readTool,
+            ChatCompletionTool writeTool,
+            ChatCompletionTool bashTool) throws Exception {
         while (true) {
-
-            // 1. Call the model.
-            ChatCompletion response =
-                    client.chat().completions().create(params.build());
-
+            ChatCompletion response = client.chat().completions().create(params.build());
             if (response.choices().isEmpty()) {
                 throw new RuntimeException("No choices in response");
             }
-            // 2. Get assistant message.
+
             var message = response.choices().get(0).message();
-
-            // 3. Save assistant message.
             params.addMessage(message);
-
-            // 4. Check tool calls.
             var toolCalls = message.toolCalls().orElse(List.of());
-
             if (toolCalls.isEmpty()) {
-                System.out.print(message.content().orElse(""));
-                break;
+                return message.content().orElse("");
             }
 
-            // 5. Execute all tool calls.
             for (var toolCall : toolCalls) {
-
                 String toolName = toolCall.function().name();
                 String argumentsJson = toolCall.function().arguments();
-
                 String result;
 
                 switch (toolName) {
-
-                    case "Read": {
-                        ReadFileTool readFileTool =
-                                objectMapper.readValue(
-                                        argumentsJson,
-                                        ReadFileTool.class
-                                );
-
-                        result = readFileTool.execute();
+                    case "Read":
+                        result = objectMapper.readValue(argumentsJson, ReadFileTool.class).execute();
                         break;
-                    }
-
-                    case "Write": {
-                        WriteFileTool writeFileTool =
-                                objectMapper.readValue(
-                                        argumentsJson,
-                                        WriteFileTool.class
-                                );
-
-                        result = writeFileTool.execute();
+                    case "Write":
+                        result = objectMapper.readValue(argumentsJson, WriteFileTool.class).execute();
                         break;
-                    }
-
-                    case "Bash": {
-                        BashTool tool =
-                                objectMapper.readValue(argumentsJson, BashTool.class);
-                        result = tool.execute();
+                    case "Bash":
+                        result = objectMapper.readValue(argumentsJson, BashTool.class).execute();
                         break;
-                    }
-
-                    case "Skill": {
-                        SkillTool skillToolRequest = objectMapper.readValue(
-                                argumentsJson, SkillTool.class);
-                        Skill skill = skills.stream()
-                                .filter(candidate -> candidate.name.equals(skillToolRequest.name))
-                                .findFirst()
-                                .orElse(null);
-                        if (skill == null) {
-                            result = "Unknown skill: " + skillToolRequest.name;
-                        } else {
-                            String[] skillArguments = skillToolRequest.args == null
-                                    || skillToolRequest.args.isBlank()
-                                    ? new String[0]
-                                    : skillToolRequest.args.trim().split("\\s+");
-                            result = substituteSkillArguments(
-                                    skill.body,
-                                    skillArguments,
-                                    skillToolRequest.args == null ? "" : skillToolRequest.args.trim())
-                                    + "\n\nSkill directory: " + skill.directory
-                                    + "\nResolve relative paths mentioned in these instructions from this directory.";
-                        }
+                    case "Skill":
+                        SkillCall skillCall = objectMapper.readValue(argumentsJson, SkillCall.class);
+                        result = executeSkill(skillCall, skills, objectMapper, client, params,
+                                readTool, writeTool, bashTool);
                         break;
-                    }
-
                     default:
-                        throw new IllegalArgumentException(
-                                "Unknown tool: " + toolName
-                        );
+                        throw new IllegalArgumentException("Unknown tool: " + toolName);
                 }
-                params.addMessage(
-                        ChatCompletionToolMessageParam.builder()
-                                .toolCallId(toolCall.id())
-                                .content(result)
-                                .build()
-                );
+
+                params.addMessage(ChatCompletionToolMessageParam.builder()
+                        .toolCallId(toolCall.id())
+                        .content(result)
+                        .build());
             }
         }
-       // System.out.println(response.content().orElse("could not find an answer"));
+    }
 
+    private static String executeSkill(
+            SkillCall skillCall,
+            List<Skill> skills,
+            ObjectMapper objectMapper,
+            OpenAIClient client,
+            ChatCompletionCreateParams.Builder params,
+            ChatCompletionTool readTool,
+            ChatCompletionTool writeTool,
+            ChatCompletionTool bashTool) throws Exception {
+        Skill skill = skills.stream()
+                .filter(candidate -> candidate.name.equals(skillCall.name()))
+                .findFirst()
+                .orElse(null);
+        if (skill == null) {
+            return "Skill not found: " + skillCall.name();
+        }
+
+        String arguments = skillCall.arguments() == null ? "" : skillCall.arguments();
+        String[] argumentList = arguments.isBlank() ? new String[0] : arguments.trim().split("\\s+");
+        String body = substituteSkillArguments(skill.body, argumentList, arguments.trim());
+        if ("fork".equals(skill.context)) {
+            ChatCompletionCreateParams.Builder subagentParams =
+                    ChatCompletionCreateParams.builder()
+                            .model("anthropic/claude-haiku-4.5")
+                            .addTool(readTool)
+                            .addTool(writeTool)
+                            .addTool(bashTool)
+                            .addTool(SkillExecuteTool.build())
+                            .addUserMessage(body);
+            String answer = runAgent(client, subagentParams, objectMapper, skills,
+                    readTool, writeTool, bashTool);
+            return "Skill " + skill.name + " ran in a separate context and returned: " + answer;
+        }
+
+        params.addUserMessage(body);
+        return "Skill " + skill.name + " instructions added to the conversation.";
     }
 
     private static List<Skill> discoverSkills() throws IOException {
@@ -291,7 +296,7 @@ public class Main {
                     continue;
                 }
                 String content = Files.readString(skillFile);
-                Skill skill = parseSkill(content, directory.toAbsolutePath().normalize());
+                Skill skill = parseSkill(content);
                 if (skill != null) {
                     skills.add(skill);
                 }
@@ -300,7 +305,7 @@ public class Main {
         return skills;
     }
 
-    private static Skill parseSkill(String content, Path directory) {
+    private static Skill parseSkill(String content) {
         String normalized = content.replace("\r\n", "\n");
         if (!normalized.startsWith("---\n")) {
             return null;
@@ -312,6 +317,7 @@ public class Main {
         String frontmatter = normalized.substring(4, closing);
         String name = null;
         String description = null;
+        String context = null;
         for (String line : frontmatter.split("\n")) {
             int colon = line.indexOf(':');
             if (colon < 0) continue;
@@ -319,6 +325,7 @@ public class Main {
             String value = line.substring(colon + 1).trim();
             if (key.equals("name")) name = value;
             if (key.equals("description")) description = value;
+            if (key.equals("context")) context = value;
         }
         if (name == null || description == null) {
             return null;
@@ -327,7 +334,9 @@ public class Main {
         if (bodyStart < normalized.length() && normalized.charAt(bodyStart) == '\n') {
             bodyStart++;
         }
-        return new Skill(name, description, normalized.substring(bodyStart).strip(), directory);
+        String body = normalized.substring(bodyStart).strip();
+
+        return new Skill(name, description, body, context, "");
     }
 
     private static String substituteSkillArguments(
@@ -400,6 +409,13 @@ public class Main {
         return expandedPrompts;
     }
 
-    private record Skill(String name, String description, String body, Path directory) {}
-    private record SkillTool(String name, String args) {}
+    private record Skill(
+            String name,
+            String description,
+            String body,
+            String context,
+            String arguments
+    ) {}
+
+    private record SkillCall(String name, String arguments) {}
 }
