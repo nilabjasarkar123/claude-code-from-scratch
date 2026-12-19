@@ -8,4 +8,4 @@
 
 set -e # Exit on failure
 
-exec java --enable-native-access=ALL-UNNAMED --enable-preview -jar /tmp/codecrafters-build-claude-code-java/codecrafters-claude-code.jar "$@"
+exec java --enable-native-access=ALL-UNNAMED -jar /tmp/codecrafters-build-claude-code-java/codecrafters-claude-code.jar "$@"

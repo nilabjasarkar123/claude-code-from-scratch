@@ -58,6 +58,49 @@ public class Main {
         }
     }
 
+    // LSP tool schema
+    static class LSPExecuteTool {
+        public static final String NAME = "LSP";
+
+        public static ChatCompletionTool build() {
+            return ChatCompletionTool.builder()
+                    .function(
+                            FunctionDefinition.builder()
+                                    .name("LSP")
+                                    .description("Returns the file, line, and character where a symbol is defined.")
+                                    .parameters(
+                                            JsonValue.from(Map.of(
+                                                    "type", "object",
+                                                    "properties", Map.of(
+                                                            "operation", Map.of(
+                                                                    "type", "string",
+                                                                    "enum", List.of("goToDefinition"),
+                                                                    "description", "The LSP operation to perform"
+                                                            ),
+                                                            "filePath", Map.of(
+                                                                    "type", "string",
+                                                                    "description", "Absolute path, or a path relative to the agent's current working directory."
+                                                            ),
+                                                            "line", Map.of(
+                                                                    "type", "integer",
+                                                                    "minimum", 1,
+                                                                    "description", "1-based line number of the symbol."
+                                                            ),
+                                                            "character", Map.of(
+                                                                    "type", "integer",
+                                                                    "minimum", 1,
+                                                                    "description", "1-based character offset in UTF-16 code units (same as character count for ASCII)."
+                                                            )
+                                                    ),
+                                                    "required", List.of("operation", "filePath", "line", "character")
+                                            ))
+                                    )
+                                    .build()
+                    )
+                    .build();
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length < 2 || !"-p".equals(args[0])) {
             System.err.println("Usage: program -p <prompt>");
@@ -161,6 +204,16 @@ public class Main {
                 )
                 .build();
 
+        // Initialize LSP client
+        LSPClient lspClient = null;
+        try {
+            lspClient = LSPClient.fromEnvironment();
+            if (lspClient != null) {
+                System.err.println("LSP client connected");
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("LSP client initialization failed", e);
+        }
 
         ChatCompletionCreateParams.Builder params =
                 ChatCompletionCreateParams.builder()
@@ -169,6 +222,12 @@ public class Main {
                         .addTool(writeTool)
                         .addTool(bashTool)
                         .addTool(SkillExecuteTool.build());
+
+        if (lspClient != null) {
+            params.addTool(LSPExecuteTool.build());
+            params.addSystemMessage("Use the LSP tool to find where a symbol is defined. " +
+                    "For goToDefinition, provide a file path and the symbol's 1-based line and character position.");
+        }
 
 
         if (!skills.isEmpty()) {
@@ -187,7 +246,7 @@ public class Main {
         ObjectMapper objectMapper = new ObjectMapper();
 
         String answer = runAgent(client, params, objectMapper, skills,
-                readTool, writeTool, bashTool);
+                readTool, writeTool, bashTool, lspClient);
         System.out.print(answer);
     }
 
@@ -198,7 +257,8 @@ public class Main {
             List<Skill> skills,
             ChatCompletionTool readTool,
             ChatCompletionTool writeTool,
-            ChatCompletionTool bashTool) throws Exception {
+            ChatCompletionTool bashTool,
+            LSPClient lspClient) throws Exception {
         while (true) {
             ChatCompletion response = client.chat().completions().create(params.build());
             if (response.choices().isEmpty()) {
@@ -230,7 +290,11 @@ public class Main {
                     case "Skill":
                         SkillCall skillCall = objectMapper.readValue(argumentsJson, SkillCall.class);
                         result = executeSkill(skillCall, skills, objectMapper, client, params,
-                                readTool, writeTool, bashTool);
+                                readTool, writeTool, bashTool, lspClient);
+                        break;
+                    case "LSP":
+                        LSPCall lspCall = objectMapper.readValue(argumentsJson, LSPCall.class);
+                        result = executeLSP(lspCall, lspClient);
                         break;
                     default:
                         throw new IllegalArgumentException("Unknown tool: " + toolName);
@@ -252,7 +316,8 @@ public class Main {
             ChatCompletionCreateParams.Builder params,
             ChatCompletionTool readTool,
             ChatCompletionTool writeTool,
-            ChatCompletionTool bashTool) throws Exception {
+            ChatCompletionTool bashTool,
+            LSPClient lspClient) throws Exception {
         Skill skill = skills.stream()
                 .filter(candidate -> candidate.name.equals(skillCall.name()))
                 .findFirst()
@@ -273,13 +338,22 @@ public class Main {
                             .addTool(bashTool)
                             .addTool(SkillExecuteTool.build())
                             .addUserMessage(body);
+            if (lspClient != null) {
+                subagentParams.addTool(LSPExecuteTool.build());
+                subagentParams.addSystemMessage("Use the LSP tool to find where a symbol is defined. " +
+                        "For goToDefinition, provide a file path and the symbol's 1-based line and character position.");
+            }
             String answer = runAgent(client, subagentParams, objectMapper, skills,
-                    readTool, writeTool, bashTool);
+                    readTool, writeTool, bashTool, lspClient);
             return "Skill " + skill.name + " ran in a separate context and returned: " + answer;
         }
 
         params.addUserMessage(body);
         return "Skill " + skill.name + " instructions added to the conversation.";
+    }
+
+    private static String executeLSP(LSPCall lspCall, LSPClient lspClient) {
+        return "LSP is not implemented yet";
     }
 
     private static List<Skill> discoverSkills() throws IOException {
@@ -418,4 +492,6 @@ public class Main {
     ) {}
 
     private record SkillCall(String name, String arguments) {}
+
+    private record LSPCall(String operation, String filePath, int line, int character) {}
 }
