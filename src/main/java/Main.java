@@ -5,15 +5,20 @@ import com.openai.models.FunctionDefinition;
 import com.openai.models.chat.completions.ChatCompletion;
 import com.openai.models.chat.completions.ChatCompletionCreateParams;
 import com.openai.models.chat.completions.ChatCompletionTool;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.openai.models.chat.completions.ChatCompletionToolMessageParam;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -244,9 +249,10 @@ public class Main {
         }
 
         ObjectMapper objectMapper = new ObjectMapper();
+        Set<String> openDocuments = new HashSet<>();
 
         String answer = runAgent(client, params, objectMapper, skills,
-                readTool, writeTool, bashTool, lspClient);
+                readTool, writeTool, bashTool, lspClient, openDocuments);
         System.out.print(answer);
     }
 
@@ -258,7 +264,8 @@ public class Main {
             ChatCompletionTool readTool,
             ChatCompletionTool writeTool,
             ChatCompletionTool bashTool,
-            LSPClient lspClient) throws Exception {
+            LSPClient lspClient,
+            Set<String> openDocuments) throws Exception {
         while (true) {
             ChatCompletion response = client.chat().completions().create(params.build());
             if (response.choices().isEmpty()) {
@@ -290,11 +297,11 @@ public class Main {
                     case "Skill":
                         SkillCall skillCall = objectMapper.readValue(argumentsJson, SkillCall.class);
                         result = executeSkill(skillCall, skills, objectMapper, client, params,
-                                readTool, writeTool, bashTool, lspClient);
+                                readTool, writeTool, bashTool, lspClient, openDocuments);
                         break;
                     case "LSP":
                         LSPCall lspCall = objectMapper.readValue(argumentsJson, LSPCall.class);
-                        result = executeLSP(lspCall, lspClient);
+                        result = executeLSP(lspCall, lspClient, objectMapper, openDocuments);
                         break;
                     default:
                         throw new IllegalArgumentException("Unknown tool: " + toolName);
@@ -317,7 +324,8 @@ public class Main {
             ChatCompletionTool readTool,
             ChatCompletionTool writeTool,
             ChatCompletionTool bashTool,
-            LSPClient lspClient) throws Exception {
+            LSPClient lspClient,
+            Set<String> openDocuments) throws Exception {
         Skill skill = skills.stream()
                 .filter(candidate -> candidate.name.equals(skillCall.name()))
                 .findFirst()
@@ -344,7 +352,7 @@ public class Main {
                         "For goToDefinition, provide a file path and the symbol's 1-based line and character position.");
             }
             String answer = runAgent(client, subagentParams, objectMapper, skills,
-                    readTool, writeTool, bashTool, lspClient);
+                    readTool, writeTool, bashTool, lspClient, openDocuments);
             return "Skill " + skill.name + " ran in a separate context and returned: " + answer;
         }
 
@@ -352,8 +360,71 @@ public class Main {
         return "Skill " + skill.name + " instructions added to the conversation.";
     }
 
-    private static String executeLSP(LSPCall lspCall, LSPClient lspClient) {
-        return "LSP is not implemented yet";
+    private static String executeLSP(
+            LSPCall lspCall,
+            LSPClient lspClient,
+            ObjectMapper objectMapper,
+            Set<String> openDocuments) throws Exception {
+        if (lspClient == null) {
+            return "LSP client is not connected";
+        }
+        if (!"goToDefinition".equals(lspCall.operation())) {
+            throw new IllegalArgumentException("Unsupported LSP operation: " + lspCall.operation());
+        }
+
+        Path cwd = Path.of("").toAbsolutePath().normalize();
+        Path filePath = cwd.resolve(lspCall.filePath()).normalize();
+        String uri = filePath.toUri().toString();
+
+        if (!openDocuments.contains(uri)) {
+            String fileName = filePath.getFileName().toString();
+            int dot = fileName.lastIndexOf('.');
+            String extension = dot >= 0 ? fileName.substring(dot) : "";
+            String languageId = lspClient.extensionToLanguage == null
+                    ? null
+                    : lspClient.extensionToLanguage.get(extension);
+            if (languageId == null || languageId.isEmpty()) {
+                return "Unsupported file extension for LSP: " + extension;
+            }
+
+            String content = Files.readString(filePath, StandardCharsets.UTF_8);
+            Map<String, Object> didOpenPayload = Map.of(
+                    "method", "textDocument/didOpen",
+                    "params", Map.of(
+                            "textDocument", Map.of(
+                                    "uri", uri,
+                                    "languageId", languageId,
+                                    "version", 1,
+                                    "text", content
+                            )
+                    )
+            );
+            lspClient.call("notify", objectMapper.writeValueAsString(didOpenPayload));
+            openDocuments.add(uri);
+        }
+
+        Map<String, Object> definitionPayload = Map.of(
+                "method", "textDocument/definition",
+                "params", Map.of(
+                        "textDocument", Map.of("uri", uri),
+                        "position", Map.of(
+                                "line", lspCall.line() - 1,
+                                "character", lspCall.character() - 1
+                        )
+                )
+        );
+        String responseJson = lspClient.call("request", objectMapper.writeValueAsString(definitionPayload));
+        JsonNode response = objectMapper.readTree(responseJson);
+
+        String targetUri = response.get("uri").asText();
+        JsonNode start = response.path("range").path("start");
+        int defLine = start.get("line").asInt() + 1;
+        int defCharacter = start.get("character").asInt() + 1;
+
+        Path targetPath = Path.of(URI.create(targetUri)).toAbsolutePath().normalize();
+        String relativePath = cwd.relativize(targetPath).toString().replace('\\', '/');
+
+        return String.format("Defined in %s:%d:%d", relativePath, defLine, defCharacter);
     }
 
     private static List<Skill> discoverSkills() throws IOException {
