@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 
 public class Main {
     private static final Pattern SKILL_ARGUMENT_PLACEHOLDER =
@@ -63,6 +64,10 @@ public class Main {
         }
     }
 
+    private static final String LSP_SYSTEM_MESSAGE =
+            "Use the LSP tool to find where a symbol is defined (goToDefinition) or referenced (findReferences). " +
+            "For both operations, provide a file path and the symbol's 1-based line and character position.";
+
     // LSP tool schema
     static class LSPExecuteTool {
         public static final String NAME = "LSP";
@@ -72,15 +77,15 @@ public class Main {
                     .function(
                             FunctionDefinition.builder()
                                     .name("LSP")
-                                    .description("Returns the file, line, and character where a symbol is defined.")
+                                    .description("Returns the file, line, and character locations where a symbol is defined or referenced.")
                                     .parameters(
                                             JsonValue.from(Map.of(
                                                     "type", "object",
                                                     "properties", Map.of(
                                                             "operation", Map.of(
                                                                     "type", "string",
-                                                                    "enum", List.of("goToDefinition"),
-                                                                    "description", "The LSP operation to perform"
+                                                                    "enum", List.of("goToDefinition", "findReferences"),
+                                                                    "description", "The LSP operation to perform: goToDefinition or findReferences."
                                                             ),
                                                             "filePath", Map.of(
                                                                     "type", "string",
@@ -230,8 +235,7 @@ public class Main {
 
         if (lspClient != null) {
             params.addTool(LSPExecuteTool.build());
-            params.addSystemMessage("Use the LSP tool to find where a symbol is defined. " +
-                    "For goToDefinition, provide a file path and the symbol's 1-based line and character position.");
+            params.addSystemMessage(LSP_SYSTEM_MESSAGE);
         }
 
 
@@ -348,8 +352,7 @@ public class Main {
                             .addUserMessage(body);
             if (lspClient != null) {
                 subagentParams.addTool(LSPExecuteTool.build());
-                subagentParams.addSystemMessage("Use the LSP tool to find where a symbol is defined. " +
-                        "For goToDefinition, provide a file path and the symbol's 1-based line and character position.");
+                subagentParams.addSystemMessage(LSP_SYSTEM_MESSAGE);
             }
             String answer = runAgent(client, subagentParams, objectMapper, skills,
                     readTool, writeTool, bashTool, lspClient, openDocuments);
@@ -368,7 +371,7 @@ public class Main {
         if (lspClient == null) {
             return "LSP client is not connected";
         }
-        if (!"goToDefinition".equals(lspCall.operation())) {
+        if (!"goToDefinition".equals(lspCall.operation()) && !"findReferences".equals(lspCall.operation())) {
             throw new IllegalArgumentException("Unsupported LSP operation: " + lspCall.operation());
         }
 
@@ -403,28 +406,80 @@ public class Main {
             openDocuments.add(uri);
         }
 
-        Map<String, Object> definitionPayload = Map.of(
-                "method", "textDocument/definition",
+        Map<String, Object> position = Map.of(
+                "line", lspCall.line() - 1,
+                "character", lspCall.character() - 1
+        );
+
+        if ("goToDefinition".equals(lspCall.operation())) {
+            Map<String, Object> definitionPayload = Map.of(
+                    "method", "textDocument/definition",
+                    "params", Map.of(
+                            "textDocument", Map.of("uri", uri),
+                            "position", position
+                    )
+            );
+            String responseJson = lspClient.call("request", objectMapper.writeValueAsString(definitionPayload));
+            JsonNode response = objectMapper.readTree(responseJson);
+
+            String targetUri = response.get("uri").asText();
+            JsonNode start = response.path("range").path("start");
+            int defLine = start.get("line").asInt() + 1;
+            int defCharacter = start.get("character").asInt() + 1;
+
+            Path targetPath = Path.of(URI.create(targetUri)).toAbsolutePath().normalize();
+            String relativePath = cwd.relativize(targetPath).toString().replace('\\', '/');
+
+            return String.format("Defined in %s:%d:%d", relativePath, defLine, defCharacter);
+        }
+
+        Map<String, Object> referencesPayload = Map.of(
+                "method", "textDocument/references",
                 "params", Map.of(
                         "textDocument", Map.of("uri", uri),
-                        "position", Map.of(
-                                "line", lspCall.line() - 1,
-                                "character", lspCall.character() - 1
-                        )
+                        "position", position,
+                        "context", Map.of("includeDeclaration", true)
                 )
         );
-        String responseJson = lspClient.call("request", objectMapper.writeValueAsString(definitionPayload));
+        String responseJson = lspClient.call("request", objectMapper.writeValueAsString(referencesPayload));
         JsonNode response = objectMapper.readTree(responseJson);
 
-        String targetUri = response.get("uri").asText();
-        JsonNode start = response.path("range").path("start");
-        int defLine = start.get("line").asInt() + 1;
-        int defCharacter = start.get("character").asInt() + 1;
+        if (response == null || !response.isArray() || response.isEmpty()) {
+            return "No references found.";
+        }
 
-        Path targetPath = Path.of(URI.create(targetUri)).toAbsolutePath().normalize();
-        String relativePath = cwd.relativize(targetPath).toString().replace('\\', '/');
+        Map<String, List<String>> grouped = new LinkedHashMap<>();
+        int totalReferences = 0;
+        for (JsonNode location : response) {
+            String targetUri = location.get("uri").asText();
+            JsonNode start = location.path("range").path("start");
+            int refLine = start.get("line").asInt() + 1;
+            int refCharacter = start.get("character").asInt() + 1;
 
-        return String.format("Defined in %s:%d:%d", relativePath, defLine, defCharacter);
+            Path targetPath = Path.of(URI.create(targetUri)).toAbsolutePath().normalize();
+            String relativePath = cwd.relativize(targetPath).toString().replace('\\', '/');
+
+            grouped.computeIfAbsent(relativePath, k -> new ArrayList<>())
+                    .add(String.format("Line %d:%d", refLine, refCharacter));
+            totalReferences++;
+        }
+
+        int fileCount = grouped.size();
+        StringBuilder result = new StringBuilder();
+        result.append(String.format(
+                "Found %d %s across %d %s:",
+                totalReferences,
+                totalReferences == 1 ? "reference" : "references",
+                fileCount,
+                fileCount == 1 ? "file" : "files"
+        ));
+        for (Map.Entry<String, List<String>> entry : grouped.entrySet()) {
+            result.append('\n').append(entry.getKey()).append(':');
+            for (String lineInfo : entry.getValue()) {
+                result.append('\n').append(lineInfo);
+            }
+        }
+        return result.toString();
     }
 
     private static List<Skill> discoverSkills() throws IOException {
